@@ -18,7 +18,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
@@ -299,20 +298,13 @@ func (ks *fileBasedKeyStore) searchKeystoreForSKI(ski []byte) (k bccsp.Key, err 
 	return nil, fmt.Errorf("key with SKI %x not found in %s", ski, ks.path)
 }
 
+// getSuffix returns the suffix of the file stored for the given alias.
+// A private key and its public half share the same SKI, so both <alias>_sk
+// and <alias>_pk may exist; the private key takes precedence.
 func (ks *fileBasedKeyStore) getSuffix(alias string) string {
-	files, _ := os.ReadDir(ks.path)
-	for _, f := range files {
-		if strings.HasPrefix(f.Name(), alias) {
-			if strings.HasSuffix(f.Name(), "sk") {
-				return "sk"
-			}
-			if strings.HasSuffix(f.Name(), "pk") {
-				return "pk"
-			}
-			if strings.HasSuffix(f.Name(), "key") {
-				return "key"
-			}
-			break
+	for _, suffix := range []string{"sk", "key", "pk"} {
+		if fi, err := os.Stat(ks.getPathForAlias(alias, suffix)); err == nil && fi.Mode().IsRegular() {
+			return suffix
 		}
 	}
 	return ""

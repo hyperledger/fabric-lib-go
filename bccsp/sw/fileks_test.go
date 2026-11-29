@@ -10,12 +10,19 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/hyperledger/fabric-lib-go/bccsp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -167,4 +174,99 @@ func TestStoreAndGetEd25519Keys(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ks.GetKey(ed25519FabricPub.SKI())
 	require.NoError(t, err)
+}
+
+// TestGetKeyPrefersPrivateKeyOverPublic checks that when both <ski>_sk and
+// <ski>_pk are present in the keystore, GetKey returns the private key.
+// See https://github.com/hyperledger/fabric-lib-go/issues/61
+func TestGetKeyPrefersPrivateKeyOverPublic(t *testing.T) {
+	t.Parallel()
+
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		key  bccsp.Key
+	}{
+		{"ecdsa", &ecdsaPrivateKey{ecdsaKey}},
+		{"ed25519", &ed25519PrivateKey{&edKey}},
+		{"rsa", &rsaPrivateKey{rsaKey}},
+		{"mldsa", &mldsaPrivateKey{mldsaKey}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ks, err := NewFileBasedKeyStore(nil, t.TempDir(), false)
+			require.NoError(t, err)
+
+			pub, err := tt.key.PublicKey()
+			require.NoError(t, err)
+			require.Equal(t, tt.key.SKI(), pub.SKI())
+
+			// Only the public half stored: GetKey returns the public key.
+			require.NoError(t, ks.StoreKey(pub))
+			k, err := ks.GetKey(pub.SKI())
+			require.NoError(t, err)
+			require.False(t, k.Private())
+
+			// Both halves stored: GetKey must return the private key.
+			require.NoError(t, ks.StoreKey(tt.key))
+			k, err = ks.GetKey(tt.key.SKI())
+			require.NoError(t, err)
+			require.True(t, k.Private())
+		})
+	}
+}
+
+// TestSignAfterImportingOwnCertificate reproduces the scenario of
+// https://github.com/hyperledger/fabric-lib-go/issues/61: importing the
+// certificate of a stored private key non-ephemerally must not prevent
+// signing with that key.
+func TestSignAfterImportingOwnCertificate(t *testing.T) {
+	t.Parallel()
+
+	ks, err := NewFileBasedKeyStore(nil, t.TempDir(), false)
+	require.NoError(t, err)
+	csp, err := NewDefaultSecurityLevelWithKeystore(ks)
+	require.NoError(t, err)
+
+	k, err := csp.KeyGen(&bccsp.ECDSAP256KeyGenOpts{Temporary: false})
+	require.NoError(t, err)
+
+	signer := k.(*ecdsaPrivateKey).privKey
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "issue-61"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &signer.PublicKey, signer)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+
+	pk, err := csp.KeyImport(cert, &bccsp.X509PublicKeyImportOpts{Temporary: false})
+	require.NoError(t, err)
+	require.Equal(t, k.SKI(), pk.SKI())
+
+	k2, err := csp.GetKey(k.SKI())
+	require.NoError(t, err)
+	require.True(t, k2.Private())
+
+	digest, err := csp.Hash([]byte("hello"), &bccsp.SHA256Opts{})
+	require.NoError(t, err)
+	sig, err := csp.Sign(k2, digest, nil)
+	require.NoError(t, err)
+	valid, err := csp.Verify(pk, sig, digest, nil)
+	require.NoError(t, err)
+	require.True(t, valid)
 }
