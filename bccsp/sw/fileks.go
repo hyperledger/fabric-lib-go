@@ -299,8 +299,12 @@ func (ks *fileBasedKeyStore) searchKeystoreForSKI(ski []byte) (k bccsp.Key, err 
 }
 
 // getSuffix returns the suffix of the file stored for the given alias.
-// A private key and its public half share the same SKI, so both <alias>_sk
-// and <alias>_pk may exist; the private key takes precedence.
+// Keys are looked up only by the exact names StoreKey writes:
+// <alias>_sk, <alias>_key and <alias>_pk. A private key and its public half
+// share the same SKI, so both <alias>_sk and <alias>_pk may exist; the private
+// key takes precedence. If none exists, GetKey falls back to
+// searchKeystoreForSKI, which finds private keys under any file name.
+// Public keys stored under any other name are not found.
 func (ks *fileBasedKeyStore) getSuffix(alias string) string {
 	for _, suffix := range []string{"sk", "key", "pk"} {
 		if fi, err := os.Stat(ks.getPathForAlias(alias, suffix)); err == nil && fi.Mode().IsRegular() {

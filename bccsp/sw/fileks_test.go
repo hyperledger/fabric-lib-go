@@ -7,12 +7,14 @@ SPDX-License-Identifier: Apache-2.0
 package sw
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
@@ -234,39 +236,95 @@ func TestGetKeyPrefersPrivateKeyOverPublic(t *testing.T) {
 func TestSignAfterImportingOwnCertificate(t *testing.T) {
 	t.Parallel()
 
-	ks, err := NewFileBasedKeyStore(nil, t.TempDir(), false)
-	require.NoError(t, err)
-	csp, err := NewDefaultSecurityLevelWithKeystore(ks)
-	require.NoError(t, err)
+	msg := []byte("hello")
+	digest := sha256.Sum256(msg)
+	pssOpts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}
 
-	k, err := csp.KeyGen(&bccsp.ECDSAP256KeyGenOpts{Temporary: false})
-	require.NoError(t, err)
-
-	signer := k.(*ecdsaPrivateKey).privKey
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "issue-61"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+	tests := []struct {
+		name string
+		// newKey creates and stores a non-ephemeral private key and
+		// returns it together with the matching crypto.Signer.
+		newKey    func(t *testing.T, csp bccsp.BCCSP, ks bccsp.KeyStore) (bccsp.Key, crypto.Signer)
+		signInput []byte
+		signOpts  bccsp.SignerOpts
+	}{
+		{
+			name: "ecdsa",
+			newKey: func(t *testing.T, csp bccsp.BCCSP, _ bccsp.KeyStore) (bccsp.Key, crypto.Signer) {
+				k, err := csp.KeyGen(&bccsp.ECDSAP256KeyGenOpts{Temporary: false})
+				require.NoError(t, err)
+				return k, k.(*ecdsaPrivateKey).privKey
+			},
+			signInput: digest[:],
+		},
+		{
+			name: "ed25519",
+			newKey: func(t *testing.T, csp bccsp.BCCSP, _ bccsp.KeyStore) (bccsp.Key, crypto.Signer) {
+				k, err := csp.KeyGen(&bccsp.ED25519KeyGenOpts{Temporary: false})
+				require.NoError(t, err)
+				return k, *k.(*ed25519PrivateKey).privKey
+			},
+			signInput: msg,
+		},
+		{
+			name: "rsa",
+			// The SW provider has no RSA key generator: store the key directly.
+			newKey: func(t *testing.T, _ bccsp.BCCSP, ks bccsp.KeyStore) (bccsp.Key, crypto.Signer) {
+				rk, err := rsa.GenerateKey(rand.Reader, 2048)
+				require.NoError(t, err)
+				k := &rsaPrivateKey{rk}
+				require.NoError(t, ks.StoreKey(k))
+				return k, rk
+			},
+			signInput: digest[:],
+			signOpts:  pssOpts,
+		},
+		{
+			name: "mldsa",
+			newKey: func(t *testing.T, csp bccsp.BCCSP, _ bccsp.KeyStore) (bccsp.Key, crypto.Signer) {
+				k, err := csp.KeyGen(&bccsp.MLDSA65KeyGenOpts{Temporary: false})
+				require.NoError(t, err)
+				return k, k.(*mldsaPrivateKey).privKey
+			},
+			signInput: msg,
+		},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &signer.PublicKey, signer)
-	require.NoError(t, err)
-	cert, err := x509.ParseCertificate(der)
-	require.NoError(t, err)
 
-	pk, err := csp.KeyImport(cert, &bccsp.X509PublicKeyImportOpts{Temporary: false})
-	require.NoError(t, err)
-	require.Equal(t, k.SKI(), pk.SKI())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	k2, err := csp.GetKey(k.SKI())
-	require.NoError(t, err)
-	require.True(t, k2.Private())
+			ks, err := NewFileBasedKeyStore(nil, t.TempDir(), false)
+			require.NoError(t, err)
+			csp, err := NewDefaultSecurityLevelWithKeystore(ks)
+			require.NoError(t, err)
 
-	digest, err := csp.Hash([]byte("hello"), &bccsp.SHA256Opts{})
-	require.NoError(t, err)
-	sig, err := csp.Sign(k2, digest, nil)
-	require.NoError(t, err)
-	valid, err := csp.Verify(pk, sig, digest, nil)
-	require.NoError(t, err)
-	require.True(t, valid)
+			k, signer := tt.newKey(t, csp, ks)
+
+			template := &x509.Certificate{
+				SerialNumber: big.NewInt(1),
+				Subject:      pkix.Name{CommonName: "issue-61"},
+				NotBefore:    time.Now().Add(-time.Hour),
+				NotAfter:     time.Now().Add(time.Hour),
+			}
+			der, err := x509.CreateCertificate(rand.Reader, template, template, signer.Public(), signer)
+			require.NoError(t, err)
+			cert, err := x509.ParseCertificate(der)
+			require.NoError(t, err)
+
+			pk, err := csp.KeyImport(cert, &bccsp.X509PublicKeyImportOpts{Temporary: false})
+			require.NoError(t, err)
+			require.Equal(t, k.SKI(), pk.SKI())
+
+			k2, err := csp.GetKey(k.SKI())
+			require.NoError(t, err)
+			require.True(t, k2.Private())
+
+			sig, err := csp.Sign(k2, tt.signInput, tt.signOpts)
+			require.NoError(t, err)
+			valid, err := csp.Verify(pk, sig, tt.signInput, tt.signOpts)
+			require.NoError(t, err)
+			require.True(t, valid)
+		})
+	}
 }
